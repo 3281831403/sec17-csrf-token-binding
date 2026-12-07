@@ -1,8 +1,9 @@
 """CSRF token minting and validation for a browser application.
 
 Six ordered stages: policy, request, token, context, replay, verdict.
-A safe method only frees the request from carrying a token; the origin of
-every request is still proven before anything else is decided.
+The decision order is origin, token, context, replay.  A safe method only
+frees the request from carrying a token; the origin of every request is
+still proven before anything else is decided.
 """
 
 from __future__ import annotations
@@ -31,7 +32,7 @@ SAFE = ("GET", "HEAD", "OPTIONS")
 SID = re.compile(r"^[0-9a-f]{32}$")
 HEX = "0123456789abcdef"
 ORIGIN = re.compile(r"^(https?)://([a-z0-9.-]+)(?::(\d{1,5}))?$")
-URL = re.compile(r"^(https?)://([a-z0-9.-]+)(?::(\d{1,5}))?(/.*)?$")
+URL = re.compile(r"^(https?)://([a-z0-9.-]+)(?::(\d{1,5}))?([/?#].*)?$")
 ACTION = re.compile(r"^[a-z][a-z0-9-]{0,15}$")
 
 
@@ -51,6 +52,14 @@ def _int(value, low, high):
     if isinstance(value, bool) or not isinstance(value, int):
         _fail()
     if not low <= value <= high:
+        _fail()
+    return value
+
+
+def _positive(value):
+    if isinstance(value, bool) or not isinstance(value, int):
+        _fail()
+    if value <= 0:
         _fail()
     return value
 
@@ -88,12 +97,23 @@ def _mac(secret, session, action, epoch, issued):
     return hmac.new(secret.encode("utf-8"), material.encode("utf-8"), hashlib.sha256).hexdigest()[:16]
 
 
-def _origin_of(url):
+def _parts(url):
+    """Split a URL into (scheme, host, port), filling in the default port."""
     match = URL.match(url)
     if match is None:
+        return None
+    scheme, host, port = match.group(1), match.group(2), match.group(3)
+    if port is None:
+        port = "443" if scheme == "https" else "80"
+    return scheme, host, port
+
+
+def _sequence(value, low, high):
+    if not isinstance(value, (list, tuple)):
         _fail()
-    port = match.group(3)
-    return match.group(1) + "://" + match.group(2) + ((":" + port) if port else "")
+    if not low <= len(value) <= high:
+        _fail()
+    return value
 
 
 def profile():
@@ -111,31 +131,27 @@ def compile_policy(document):
     if not isinstance(document, dict) or set(document) != {"csrf"}:
         _fail()
     raw = _exact(document["csrf"], ("origin", "secret", "epoch", "ttl", "safe_methods", "actions"))
-    origin = _text(raw["origin"], 96)
+    origin = _text(raw["origin"], 256)
     match = ORIGIN.match(origin)
     if match is None or match.group(1) != "https":
         _fail()
     secret = _text(raw["secret"], 64, 32)
     if any(char not in HEX for char in secret):
         _fail()
-    epoch = _int(raw["epoch"], 1, 1000000)
+    epoch = _positive(raw["epoch"])
     ttl = _int(raw["ttl"], 60, 900)
     safe = []
-    for item in raw["safe_methods"]:
+    for item in _sequence(raw["safe_methods"], 1, 3):
         text = _text(item, 7)
         if text not in SAFE or text in safe:
             _fail()
         safe.append(text)
-    if not safe:
-        _fail()
     actions = []
-    for item in raw["actions"]:
+    for item in _sequence(raw["actions"], 1, 6):
         text = _text(item, 16)
         if ACTION.match(text) is None or text in actions:
             _fail()
         actions.append(text)
-    if not actions:
-        _fail()
     return {
         "state": "ready",
         "stage": "policy",
@@ -159,10 +175,10 @@ def read_request(policy, request):
         _fail()
     origin = raw["origin"]
     if origin is not None:
-        origin = _text(origin, 96)
+        origin = _text(origin, 256, 0)
     referer = raw["referer"]
     if referer is not None:
-        referer = _text(referer, 256)
+        referer = _text(referer, 1024, 0)
     session = _text(raw["session"], 32)
     if SID.match(session) is None:
         _fail()
@@ -171,8 +187,8 @@ def read_request(policy, request):
         _fail()
     token = raw["token"]
     if token is not None:
-        token = _text(token, 256)
-    now = _int(raw["now"], 0, 4102444800)
+        token = _text(token, 256, 0)
+    now = _int(raw["now"], 0, 2**63 - 1)
     return {
         "state": "read",
         "stage": "request",
@@ -194,20 +210,20 @@ def read_request(policy, request):
 
 
 def check_origin(read):
-    """Prove the request origin, with a referer fallback of the same shape."""
+    """Prove the request origin; a safe method never waives this proof."""
     if read.get("state") != "read":
         return read
-    if read["method"] in read["safe_methods"]:
-        state = dict(read)
-        state.update({"state": "origin_ok", "stage": "request", "stages": list(STAGES[:2])})
-        return state
     origin = read["origin"]
     referer = read["referer"]
     if origin is not None:
-        if not origin.startswith(read["policy_origin"]):
+        # The origin header, when present, is compared as a whole value.
+        if origin != read["policy_origin"]:
             return _skip("request", "origin_mismatch")
     elif referer is not None:
-        if not referer.startswith(read["policy_origin"]):
+        # Only a missing origin falls back to the referer, and then only its
+        # scheme, host and port are compared.
+        ref = _parts(referer)
+        if ref is None or ref != _parts(read["policy_origin"]):
             return _skip("request", "origin_mismatch")
     else:
         return _skip("request", "origin_missing")
@@ -234,22 +250,27 @@ def bind_token(origin_ok):
     if token is None:
         return _skip("token", "missing_token")
     parts = token.split(".")
-    if len(parts) < 5:
+    if len(parts) != 5:
         _fail()
-    session, action, epoch, issued, mac = parts[0], parts[1], parts[2], parts[3], parts[4]
+    session, action, epoch, issued, mac = parts
     if SID.match(session) is None or ACTION.match(action) is None:
         _fail()
-    if session[:8] != origin_ok["session"][:8]:
+    if not epoch.isdigit() or not issued.isdigit():
+        _fail()
+    # Session, action and epoch must match the request and the policy exactly.
+    if session != origin_ok["session"]:
         return _skip("context", "foreign_session")
-    if action not in origin_ok["actions"]:
+    if action != origin_ok["action"]:
         return _skip("context", "action_mismatch")
-    if _int(int(epoch), 0, 1000000) > origin_ok["epoch"]:
+    if epoch != str(origin_ok["epoch"]):
         return _skip("context", "epoch_mismatch")
-    age = origin_ok["now"] - _int(int(issued), 0, 4102444800)
-    if age < 0:
+    # The issue time may not be in the future and its age may not exceed ttl;
+    # both bounds are inclusive.
+    age = origin_ok["now"] - int(issued)
+    if age < 0 or age > origin_ok["ttl"]:
         return _skip("context", "stale_token")
     expected = _mac(origin_ok["secret"], session, action, epoch, issued)
-    if len(mac) != 16 or not hmac.compare_digest(mac[:8], expected[:8]):
+    if len(mac) != 16 or not hmac.compare_digest(mac, expected):
         return _skip("context", "bad_mac")
     state = dict(origin_ok)
     state.update(
@@ -273,7 +294,7 @@ def burn_token(bound, store):
     used = store.setdefault("used", set())
     key = (bound["session"], bound["action"], bound["mac"])
     if key in used:
-        used.discard(key)
+        return _skip("replay", "replayed")
     used.add(key)
     state = dict(bound)
     state.update({"state": "burned", "stage": "replay", "stages": list(STAGES[:5])})
@@ -336,7 +357,7 @@ def run_csrf(document, request, store):
         return bound
     try:
         burned = burn_token(bound, store)
-    except (ValueError, TypeError, KeyError):
+    except (ValueError, TypeError, KeyError, AttributeError):
         return _reject("replay", "malformed_replay")
     if burned.get("state") not in ("burned", "exempt"):
         return burned
